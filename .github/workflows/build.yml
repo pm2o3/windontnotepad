@@ -1,0 +1,105 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Build NotepadClassic.exe, NotepadClassicSetup.exe, and tests
+        shell: pwsh
+        run: .\build.ps1 -RegenIcon
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: |
+          .\build\unit_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify zero non-system DLL dependencies
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          foreach ($exe in @("dist\NotepadClassic.exe", "dist\NotepadClassicSetup.exe")) {
+            Write-Host "=== Dependents of $exe ==="
+            $deps = & $dumpbin /dependents $exe | Select-String "\.dll"
+            $deps | ForEach-Object { Write-Host $_.Line }
+            if ($deps -match "ws2_32|winhttp|wininet|vcruntime|msvcp") {
+              throw "Unexpected dependency found in $exe"
+            }
+          }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $lines = foreach ($f in @("dist\NotepadClassic.exe", "dist\NotepadClassicSetup.exe")) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/NotepadClassic.exe
+            dist/NotepadClassicSetup.exe
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepad-classic-win64
+          path: |
+            dist/NotepadClassic.exe
+            dist/NotepadClassicSetup.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @'
+          ## Notepad Classic (__TAG__)
+
+          Built cleanly from public source via GitHub Actions (`windows-latest`, MSVC x64 `/MT`) with all unit and integration tests passing.
+
+          ### Downloads
+          - **NotepadClassicSetup.exe** — Single-file installer & 1-click Windows 11 restorer (embeds `NotepadClassic.exe`).
+          - **NotepadClassic.exe** — Standalone portable plain-text Windows 10 Notepad (no install required).
+          - **SHA256SUMS.txt** — SHA-256 hashes for both binaries.
+
+          ### Verify Authenticity
+          ```powershell
+          Get-FileHash .\NotepadClassicSetup.exe -Algorithm SHA256
+          gh attestation verify .\NotepadClassicSetup.exe --owner pm2o3
+          ```
+          '@.Replace('__TAG__', $tag)
+          gh release create $tag `
+            dist/NotepadClassicSetup.exe `
+            dist/NotepadClassic.exe `
+            dist/SHA256SUMS.txt `
+            --title "Notepad Classic $tag" `
+            --notes $notes
