@@ -40,7 +40,7 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
           foreach ($exe in @("dist\NotepadClassic.exe", "dist\NotepadClassicSetup.exe")) {
             Write-Host "=== Dependents of $exe ==="
-            $deps = & $dumpbin /dependents $exe | Select-String "\.dll"
+            $deps = & $dumpbin /dependents $exe | Select-String "\.(dll|drv)\b"
             $deps | ForEach-Object { Write-Host $_.Line }
             if ($deps -match "ws2_32|winhttp|wininet|vcruntime|msvcp") {
               throw "Unexpected dependency found in $exe"

@@ -84,7 +84,7 @@ bool RegKeyExists(HKEY root, const wchar_t* subkey) {
     return false;
 }
 
-bool ReadRegSz(HKEY root, const wchar_t* subkey, const wchar_t* valName, std::wstring& out) {
+bool ReadRegSz(HKEY root, const wchar_t* subkey, const wchar_t* valName, std::wstring& out, DWORD* outType = nullptr) {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(root, subkey, 0, KEY_READ | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) {
         return false;
@@ -95,6 +95,7 @@ bool ReadRegSz(HKEY root, const wchar_t* subkey, const wchar_t* valName, std::ws
         RegCloseKey(hKey);
         return false;
     }
+    if (outType) *outType = type;
     if (cb < sizeof(wchar_t)) {
         out.clear();
         RegCloseKey(hKey);
@@ -341,7 +342,9 @@ bool CreateShortcutLnk(const std::wstring& lnkPath, const std::wstring& targetEx
 }
 
 void WriteIniStr(const std::wstring& file, const wchar_t* sec, const wchar_t* key, const std::wstring& val) {
-    WritePrivateProfileStringW(sec, key, val.c_str(), file.c_str());
+    // GetPrivateProfileStringW strips one matching pair of outer quotes on read; wrapping every
+    // value preserves quoted command lines (e.g. "C:\Program Files\app.exe" "%1") losslessly.
+    WritePrivateProfileStringW(sec, key, (L"\"" + val + L"\"").c_str(), file.c_str());
 }
 
 std::wstring ReadIniStr(const std::wstring& file, const wchar_t* sec, const wchar_t* key, const wchar_t* def = L"") {
@@ -349,6 +352,49 @@ std::wstring ReadIniStr(const std::wstring& file, const wchar_t* sec, const wcha
     GetPrivateProfileStringW(sec, key, def, buf, ARRAYSIZE(buf), file.c_str());
     return buf;
 }
+
+// Records an HKLM string value's presence, data, and type (REG_SZ / REG_EXPAND_SZ).
+// Values already pointing to NotepadClassic.exe are treated as absent so uninstall never
+// restores references to an executable it is deleting.
+bool BackupRegValue(const std::wstring& file, const wchar_t* sec, const std::wstring& name, const std::wstring& subkey, const wchar_t* valName) {
+    std::wstring val;
+    DWORD type = REG_SZ;
+    bool had = ReadRegSz(HKEY_LOCAL_MACHINE, subkey.c_str(), valName, val, &type)
+        && !ContainsIgnoreCase(val, NC_EDITOR_EXE_NAME);
+    WriteIniStr(file, sec, (L"Had" + name).c_str(), had ? L"1" : L"0");
+    if (had) {
+        WriteIniStr(file, sec, name.c_str(), val);
+        WriteIniStr(file, sec, (name + L"Type").c_str(), std::to_wstring(type));
+    }
+    return had;
+}
+
+void RestoreRegValue(const std::wstring& file, const wchar_t* sec, const std::wstring& name, const std::wstring& subkey, const wchar_t* valName) {
+    if (ReadIniStr(file, sec, (L"Had" + name).c_str(), L"0") != L"1") {
+        DeleteRegVal(HKEY_LOCAL_MACHINE, subkey.c_str(), valName);
+        return;
+    }
+    std::wstring val = ReadIniStr(file, sec, name.c_str());
+    std::wstring typeStr = ReadIniStr(file, sec, (name + L"Type").c_str());
+    // Backward compatibility: v1.0.0 backups did not record the registry value type.
+    DWORD regType = typeStr.empty()
+        ? (val.find(L'%') != std::wstring::npos ? REG_EXPAND_SZ : REG_SZ)
+        : static_cast<DWORD>(_wtoi(typeStr.c_str()));
+    WriteRegSz(HKEY_LOCAL_MACHINE, subkey.c_str(), valName, val, regType);
+}
+
+struct LegacyVerb {
+    const wchar_t* verb;
+    const wchar_t* hadKey;
+    const wchar_t* commandKey;
+    const wchar_t* inboxFallback; // Used only when restoring from a v1.0.0 backup without saved command text
+};
+
+const LegacyVerb kLegacyVerbs[] = {
+    { L"open",  L"HadOpen",  L"OpenCommand",  L"%SystemRoot%\\system32\\NOTEPAD.EXE %1" },
+    { L"edit",  L"HadEdit",  L"EditCommand",  L"%SystemRoot%\\system32\\NOTEPAD.EXE %1" },
+    { L"print", L"HadPrint", L"PrintCommand", L"%SystemRoot%\\system32\\NOTEPAD.EXE /p %1" },
+};
 
 void SavePreInstallBackupIfMissing(const SystemHookStatus& preStatus, bool willRemoveStore, std::wstring& log) {
     std::wstring backupFile = GetBackupFilePath();
@@ -383,6 +429,11 @@ void SavePreInstallBackupIfMissing(const SystemHookStatus& preStatus, bool willR
             DWORD dw = 0;
             if (ReadRegSz(HKEY_LOCAL_MACHINE, sub.c_str(), L"FilterFullPath", s))
                 WriteIniStr(backupFile, sec.c_str(), L"FilterFullPath", s);
+            if (ReadRegSz(HKEY_LOCAL_MACHINE, sub.c_str(), L"Debugger", s) && ContainsIgnoreCase(s, NC_EDITOR_EXE_NAME)) {
+                // Already hooked by us while the original backup is missing: record Windows 11 defaults.
+                WriteIniStr(backupFile, sec.c_str(), L"HadAliasRedirect", L"1");
+                continue;
+            }
             if (ReadRegDword(HKEY_LOCAL_MACHINE, sub.c_str(), L"AppExecutionAliasRedirect", dw)) {
                 WriteIniStr(backupFile, sec.c_str(), L"HadAliasRedirect", L"1");
                 WriteIniStr(backupFile, sec.c_str(), L"AliasRedirect", std::to_wstring(dw));
@@ -394,17 +445,18 @@ void SavePreInstallBackupIfMissing(const SystemHookStatus& preStatus, bool willR
         }
     }
 
-    WriteIniStr(backupFile, L"Registry", L"AppPathsHklmExisted", RegKeyExists(HKEY_LOCAL_MACHINE, kAppPathsHklmKey) ? L"1" : L"0");
+    BackupRegValue(backupFile, L"Registry", L"AppPath", kAppPathsHklmKey, nullptr);
+    BackupRegValue(backupFile, L"Registry", L"AppPathDir", kAppPathsHklmKey, L"Path");
     WriteIniStr(backupFile, L"Registry", L"TxtShellNewExisted", RegKeyExists(HKEY_LOCAL_MACHINE, kTxtShellNewKey) ? L"1" : L"0");
 
-    std::wstring legacyDesc, legacyIcon;
-    WriteIniStr(backupFile, L"TxtLegacy", L"HadDefault", ReadRegSz(HKEY_LOCAL_MACHINE, kTxtFileLegacyKey, nullptr, legacyDesc) ? L"1" : L"0");
-    WriteIniStr(backupFile, L"TxtLegacy", L"Default", legacyDesc);
-    WriteIniStr(backupFile, L"TxtLegacy", L"HadDefaultIcon", ReadRegSz(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\DefaultIcon").c_str(), nullptr, legacyIcon) ? L"1" : L"0");
-    WriteIniStr(backupFile, L"TxtLegacy", L"DefaultIcon", legacyIcon);
-    WriteIniStr(backupFile, L"TxtLegacy", L"HadOpen", RegKeyExists(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\open").c_str()) ? L"1" : L"0");
-    WriteIniStr(backupFile, L"TxtLegacy", L"HadEdit", RegKeyExists(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\edit").c_str()) ? L"1" : L"0");
-    WriteIniStr(backupFile, L"TxtLegacy", L"HadPrint", RegKeyExists(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\print").c_str()) ? L"1" : L"0");
+    const std::wstring legacyKey = kTxtFileLegacyKey;
+    BackupRegValue(backupFile, L"TxtLegacy", L"Default", legacyKey, nullptr);
+    BackupRegValue(backupFile, L"TxtLegacy", L"DefaultIcon", legacyKey + L"\\DefaultIcon", nullptr);
+    for (const LegacyVerb& v : kLegacyVerbs) {
+        std::wstring cmdSubkey = legacyKey + L"\\shell\\" + v.verb + L"\\command";
+        bool hadCmd = BackupRegValue(backupFile, L"TxtLegacy", v.commandKey, cmdSubkey, nullptr);
+        WriteIniStr(backupFile, L"TxtLegacy", v.hadKey, hadCmd ? L"1" : L"0");
+    }
 
     for (const wchar_t* ext : kExtraDefaultExtensions) {
         std::wstring extKey = std::wstring(L"SOFTWARE\\Classes\\") + ext;
@@ -613,7 +665,7 @@ bool InstallNotepadClassic(const InstallOptions& opts, std::wstring& log) {
         AppendLog(log, L"Removing Windows 11 Store Notepad package for seamless takeover...");
         DWORD exitCode = 0;
         std::wstring psOut;
-        std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Get-AppxPackage -Name Microsoft.WindowsNotepad | Remove-AppxPackage\"";
+        std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; Get-AppxPackage -Name Microsoft.WindowsNotepad | Remove-AppxPackage\"";
         if (RunHiddenProcess(psCmd, exitCode, psOut) && exitCode == 0) {
             AppendLog(log, L"[OK] Removed Windows 11 Store Notepad (can be restored any time).");
             // Update backup flag so Restore knows we removed it
@@ -670,14 +722,21 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
         winDir + L"\\notepad.exe",
     };
 
-    WriteRegDword(HKEY_LOCAL_MACHINE, kIfeoBaseKey, L"UseFilter", 1);
+    if (hasBackup && ReadIniStr(backupFile, L"IFEO", L"HadUseFilter", L"1") != L"1") {
+        DeleteRegVal(HKEY_LOCAL_MACHINE, kIfeoBaseKey, L"UseFilter");
+    } else {
+        DWORD useFilter = hasBackup ? static_cast<DWORD>(_wtoi(ReadIniStr(backupFile, L"IFEO", L"UseFilter", L"1").c_str())) : 1;
+        WriteRegDword(HKEY_LOCAL_MACHINE, kIfeoBaseKey, L"UseFilter", useFilter);
+    }
     for (int i = 0; i < 3; ++i) {
         std::wstring sub = std::wstring(kIfeoBaseKey) + L"\\" + std::to_wstring(i);
         std::wstring sec = L"IFEO_" + std::to_wstring(i);
 
         DeleteRegVal(HKEY_LOCAL_MACHINE, sub.c_str(), L"Debugger");
 
-        if (hasBackup) {
+        if (hasBackup && ReadIniStr(backupFile, sec.c_str(), L"Existed", L"1") != L"1") {
+            DeleteRegTree(HKEY_LOCAL_MACHINE, sub.c_str());
+        } else if (hasBackup) {
             std::wstring prevDbg = ReadIniStr(backupFile, sec.c_str(), L"Debugger", L"");
             if (!prevDbg.empty()) {
                 WriteRegSz(HKEY_LOCAL_MACHINE, sub.c_str(), L"Debugger", prevDbg);
@@ -685,7 +744,7 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
             std::wstring prevFilter = ReadIniStr(backupFile, sec.c_str(), L"FilterFullPath", defaultTargets[i].c_str());
             WriteRegSz(HKEY_LOCAL_MACHINE, sub.c_str(), L"FilterFullPath", prevFilter);
 
-            std::wstring hadAlias = ReadIniStr(backupFile, sec.c_str(), L"HadAliasRedirect", L"1");
+            std::wstring hadAlias = ReadIniStr(backupFile, sec.c_str(), L"HadAliasRedirect", L"0");
             if (hadAlias == L"1") {
                 DWORD aliasVal = static_cast<DWORD>(_wtoi(ReadIniStr(backupFile, sec.c_str(), L"AliasRedirect", L"1").c_str()));
                 std::wstring pkgs = ReadIniStr(backupFile, sec.c_str(), L"AliasRedirectPackages", L"*");
@@ -700,9 +759,12 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
     }
     AppendLog(log, L"[OK] Restored IFEO notepad.exe to Windows 11 defaults.");
 
-    // Remove our HKLM App Paths entry if we added it
-    if (!hasBackup || ReadIniStr(backupFile, L"Registry", L"AppPathsHklmExisted", L"0") != L"1") {
+    // Remove or restore HKLM App Paths entry
+    if (!hasBackup || ReadIniStr(backupFile, L"Registry", L"HadAppPath", L"0") != L"1") {
         DeleteRegTree(HKEY_LOCAL_MACHINE, kAppPathsHklmKey);
+    } else {
+        RestoreRegValue(backupFile, L"Registry", L"AppPath", kAppPathsHklmKey, nullptr);
+        RestoreRegValue(backupFile, L"Registry", L"AppPathDir", kAppPathsHklmKey, L"Path");
     }
 
     // 2. Clean up ProgID, Applications, Capabilities, Context Menu
@@ -731,19 +793,27 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
     }
 
     // Restore txtfilelegacy & .txt\ShellNew to original state
-    if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", L"HadOpen", L"0") != L"1") {
-        DeleteRegTree(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\open").c_str());
-    }
-    if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", L"HadEdit", L"0") != L"1") {
-        DeleteRegTree(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\edit").c_str());
-    }
-    if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", L"HadPrint", L"0") != L"1") {
-        DeleteRegTree(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\shell\\print").c_str());
+    const std::wstring legacyKey = kTxtFileLegacyKey;
+    for (const LegacyVerb& v : kLegacyVerbs) {
+        std::wstring verbKey = legacyKey + L"\\shell\\" + v.verb;
+        std::wstring cmdKey = verbKey + L"\\command";
+        if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", v.hadKey, L"0") != L"1") {
+            DeleteRegTree(HKEY_LOCAL_MACHINE, verbKey.c_str());
+        } else if (ReadIniStr(backupFile, L"TxtLegacy", (std::wstring(L"Had") + v.commandKey).c_str()).empty()) {
+            // Restoring from a v1.0.0 backup that recorded presence but not the original command string
+            WriteRegSz(HKEY_LOCAL_MACHINE, cmdKey.c_str(), nullptr, v.inboxFallback, REG_EXPAND_SZ);
+        } else {
+            RestoreRegValue(backupFile, L"TxtLegacy", v.commandKey, cmdKey, nullptr);
+        }
     }
     if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", L"HadDefaultIcon", L"0") != L"1") {
-        DeleteRegTree(HKEY_LOCAL_MACHINE, (std::wstring(kTxtFileLegacyKey) + L"\\DefaultIcon").c_str());
+        DeleteRegTree(HKEY_LOCAL_MACHINE, (legacyKey + L"\\DefaultIcon").c_str());
+    } else {
+        RestoreRegValue(backupFile, L"TxtLegacy", L"DefaultIcon", legacyKey + L"\\DefaultIcon", nullptr);
     }
-    if (!hasBackup || ReadIniStr(backupFile, L"TxtLegacy", L"HadDefault", L"0") != L"1") {
+    if (hasBackup) {
+        RestoreRegValue(backupFile, L"TxtLegacy", L"Default", legacyKey, nullptr);
+    } else {
         DeleteRegVal(HKEY_LOCAL_MACHINE, kTxtFileLegacyKey, nullptr);
     }
     if (!hasBackup || ReadIniStr(backupFile, L"Registry", L"TxtShellNewExisted", L"0") != L"1") {
@@ -777,7 +847,7 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
                 escapedManifest.push_back(ch);
                 if (ch == L'\'') escapedManifest.push_back(L'\'');
             }
-            std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Add-AppxPackage -DisableDevelopmentMode -Register '" + escapedManifest + L"'\"";
+            std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; Add-AppxPackage -DisableDevelopmentMode -Register '" + escapedManifest + L"'\"";
             if (RunHiddenProcess(psCmd, exitCode, psOut) && exitCode == 0) {
                 restored = true;
                 AppendLog(log, L"[OK] Re-registered Windows 11 Store Notepad offline from local package.");
@@ -785,7 +855,8 @@ bool UninstallAndRestoreWin11(std::wstring& log, bool& outNeedsStoreDownload) {
         }
 
         if (!restored) {
-            std::wstring psAllUsers = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$p = Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad | Select-Object -First 1; if ($p) { Add-AppxPackage -DisableDevelopmentMode -Register (Join-Path $p.InstallLocation 'AppxManifest.xml'); exit 0 } else { exit 2 }\"";
+            // Stop on non-terminating Add-AppxPackage errors so we fall through to winget/Store instead of returning 0.
+            std::wstring psAllUsers = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; $p = Get-AppxPackage -AllUsers -Name Microsoft.WindowsNotepad | Select-Object -First 1; if ($p) { Add-AppxPackage -DisableDevelopmentMode -Register (Join-Path $p.InstallLocation 'AppxManifest.xml'); exit 0 } else { exit 2 }\"";
             if (RunHiddenProcess(psAllUsers, exitCode, psOut) && exitCode == 0) {
                 restored = true;
                 AppendLog(log, L"[OK] Re-registered Windows 11 Store Notepad from provisioned system package.");

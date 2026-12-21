@@ -261,6 +261,54 @@ bool RenderDocumentToPrinterDC(HDC hdc, const AppState& app, int fromPage, int t
     return ok;
 }
 
+void SetDevModeOrientation(DEVMODEW& dm, bool landscape) {
+    dm.dmFields |= DM_ORIENTATION;
+    dm.dmOrientation = landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+}
+
+// Loads the default printer's DEVMODE if none has been initialized yet, then applies orientation.
+void PrepareDevMode(PageSetupSettings& ps, bool landscape) {
+    if (!ps.hDevMode && !ps.hDevNames) {
+        PRINTDLGW pd{};
+        pd.lStructSize = sizeof(pd);
+        pd.Flags = PD_RETURNDEFAULT | PD_NOWARNING;
+        if (PrintDlgW(&pd)) {
+            ps.hDevMode = pd.hDevMode;
+            ps.hDevNames = pd.hDevNames;
+        }
+    }
+    if (ps.hDevMode) {
+        if (auto* dm = static_cast<DEVMODEW*>(GlobalLock(ps.hDevMode))) {
+            SetDevModeOrientation(*dm, landscape);
+            GlobalUnlock(ps.hDevMode);
+        }
+    }
+}
+
+// Builds a validated DEVMODE for the named printer with our orientation applied (empty on failure).
+std::vector<BYTE> BuildPrinterDevMode(const std::wstring& printer, bool landscape) {
+    std::vector<BYTE> buf;
+    std::wstring name = printer;
+    HANDLE hPrinter = nullptr;
+    if (!OpenPrinterW(name.data(), &hPrinter, nullptr)) {
+        return buf;
+    }
+    LONG cb = DocumentPropertiesW(nullptr, hPrinter, name.data(), nullptr, nullptr, 0);
+    if (cb > 0) {
+        buf.resize(static_cast<size_t>(cb));
+        auto* dm = reinterpret_cast<DEVMODEW*>(buf.data());
+        if (DocumentPropertiesW(nullptr, hPrinter, name.data(), dm, nullptr, DM_OUT_BUFFER) == IDOK) {
+            SetDevModeOrientation(*dm, landscape);
+            // Let the printer driver merge and validate any orientation-dependent fields.
+            DocumentPropertiesW(nullptr, hPrinter, name.data(), dm, dm, DM_IN_BUFFER | DM_OUT_BUFFER);
+        } else {
+            buf.clear();
+        }
+    }
+    ClosePrinter(hPrinter);
+    return buf;
+}
+
 INT_PTR CALLBACK PageSetupDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* app = reinterpret_cast<AppState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
 
@@ -283,6 +331,7 @@ INT_PTR CALLBACK PageSetupDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lPa
         if (!app) break;
         switch (LOWORD(wParam)) {
         case IDC_PS_PRINTER: {
+            PrepareDevMode(app->settings.pageSetup, IsDlgButtonChecked(hDlg, IDC_PS_LANDSCAPE) == BST_CHECKED);
             PAGESETUPDLGW psd{};
             psd.lStructSize = sizeof(psd);
             psd.hwndOwner = hDlg;
@@ -321,13 +370,6 @@ INT_PTR CALLBACK PageSetupDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lPa
             ps.marginBottom = ParseInchesToThousandths(GetDlgString(hDlg, IDC_PS_BOTTOM), ps.marginBottom);
             ps.header = GetDlgString(hDlg, IDC_PS_HEADER);
             ps.footer = GetDlgString(hDlg, IDC_PS_FOOTER);
-            if (ps.hDevMode) {
-                if (auto* dm = static_cast<DEVMODEW*>(GlobalLock(ps.hDevMode))) {
-                    dm->dmFields |= DM_ORIENTATION;
-                    dm->dmOrientation = ps.landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
-                    GlobalUnlock(ps.hDevMode);
-                }
-            }
             EndDialog(hDlg, IDOK);
             return TRUE;
         }
@@ -387,6 +429,8 @@ void ShowPageSetupDialog(AppState& app) {
 }
 
 bool PrintDocumentInteractive(AppState& app) {
+    PrepareDevMode(app.settings.pageSetup, app.settings.pageSetup.landscape);
+
     PRINTDLGW pd{};
     pd.lStructSize = sizeof(pd);
     pd.hwndOwner = app.hMainWnd;
@@ -404,6 +448,13 @@ bool PrintDocumentInteractive(AppState& app) {
 
     app.settings.pageSetup.hDevMode = pd.hDevMode;
     app.settings.pageSetup.hDevNames = pd.hDevNames;
+    // Keep Page Setup in sync if the user changed orientation inside the Print dialog.
+    if (pd.hDevMode) {
+        if (auto* dm = static_cast<DEVMODEW*>(GlobalLock(pd.hDevMode))) {
+            app.settings.pageSetup.landscape = (dm->dmOrientation == DMORIENT_LANDSCAPE);
+            GlobalUnlock(pd.hDevMode);
+        }
+    }
 
     bool useRange = (pd.Flags & PD_PAGENUMS) != 0;
     bool ok = RenderDocumentToPrinterDC(pd.hDC, app, pd.nFromPage, pd.nToPage, useRange);
@@ -435,11 +486,12 @@ bool PrintDocumentDirect(
         return false;
     }
 
+    std::vector<BYTE> devMode = BuildPrinterDevMode(targetPrinter, app.settings.pageSetup.landscape);
     HDC hdc = CreateDCW(
         driverName.empty() ? L"WINSPOOL" : driverName.c_str(),
         targetPrinter.c_str(),
         portName.empty() ? nullptr : portName.c_str(),
-        nullptr);
+        devMode.empty() ? nullptr : reinterpret_cast<const DEVMODEW*>(devMode.data()));
     if (!hdc) {
         return false;
     }

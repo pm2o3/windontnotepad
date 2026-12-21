@@ -176,7 +176,7 @@ BEGIN
     EDITTEXT        IDC_PS_HEADER, 46, 70, 214, 14, ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT           "&Footer:", IDC_STATIC, 8, 92, 34, 10
     EDITTEXT        IDC_PS_FOOTER, 46, 90, 214, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT           "Codes: &f file name, &p page, &d date, &t time, &l left, &c center, &r right", IDC_STATIC, 8, 112, 252, 18
+    LTEXT           "Codes: &f file name, &p page, &d date, &t time, &l left, &c center, &r right", IDC_STATIC, 8, 112, 252, 18, SS_NOPREFIX
     PUSHBUTTON      "Paper && &Printer...", IDC_PS_PRINTER, 8, 148, 86, 16, WS_TABSTOP
     DEFPUSHBUTTON   "OK", IDOK, 154, 148, 50, 16, WS_TABSTOP
     PUSHBUTTON      "Cancel", IDCANCEL, 210, 148, 50, 16, WS_TABSTOP

@@ -19,12 +19,12 @@ Both executables are statically linked (`/MT`) against inbox Windows DLLs only â
 
 This repository is intentionally small, readable, and built publicly in GitHub Actions so anyone can audit every line before running an `.exe`:
 
-1. **Read the entire source code** (~1,900 lines of plain C++20/Win32):
+1. **Read the entire source code** (~4,800 lines of plain C++20/Win32):
    - **Editor** (`src/editor/`): Pure Win32 `EDIT` control ([`main.cpp`](src/editor/main.cpp), [`edit_ops.cpp`](src/editor/edit_ops.cpp), [`encoding.cpp`](src/editor/encoding.cpp), [`file_io.cpp`](src/editor/file_io.cpp), [`find_replace.cpp`](src/editor/find_replace.cpp), [`print.cpp`](src/editor/print.cpp), [`settings.cpp`](src/editor/settings.cpp)).
    - **Windows 11 hook installer & restorer** (`src/setup/`): Every single registry key, file path, and PowerShell command is in one file: [`src/setup/hooks.cpp`](src/setup/hooks.cpp) (GUI/CLI wrapper in [`src/setup/setup_main.cpp`](src/setup/setup_main.cpp)).
    - **Icon generator**: [`assets/generate_icon.py`](assets/generate_icon.py) generates `assets/notepad_classic.ico` procedurally using only Python's standard library.
 2. **Zero networking code**: Neither `NotepadClassic.exe` nor `NotepadClassicSetup.exe` imports any networking DLL (`ws2_32.dll`, `winhttp.dll`, `wininet.dll`), enforced automatically in CI (`.github/workflows/build.yml`).
-   - `NotepadClassic.exe` only imports `USER32`, `GDI32`, `COMDLG32`, `COMCTL32`, `SHELL32`, `ole32`, `ADVAPI32`, `KERNEL32`.
+   - `NotepadClassic.exe` only imports `USER32`, `GDI32`, `COMDLG32`, `COMCTL32`, `SHELL32`, `ole32`, `ADVAPI32`, `KERNEL32`, and `WINSPOOL.DRV` (printing).
    - `NotepadClassicSetup.exe` only imports `USER32`, `GDI32`, `COMCTL32`, `SHELL32`, `ole32`, `ADVAPI32`, `KERNEL32`.
 3. **Verify Release `.exe`s match this exact public source**:
    - Releases are built directly by GitHub Actions (`.github/workflows/build.yml`) with `SHA256SUMS.txt` and GitHub Build Provenance Attestations:

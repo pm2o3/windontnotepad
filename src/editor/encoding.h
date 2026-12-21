@@ -44,6 +44,9 @@ DecodedDocument DecodeBufferAs(const uint8_t* data, size_t size, TextEncoding ex
 // Encodes edit-ready UTF-16 text into raw file bytes using the chosen encoding and line ending.
 std::vector<uint8_t> EncodeText(const std::wstring& editText, TextEncoding encoding, LineEnding lineEnding);
 
+// Returns true if saving as ANSI would drop or alter characters unsupported by CP_ACP.
+bool AnsiEncodingLosesText(const std::wstring& editText);
+
 const wchar_t* EncodingDisplayName(TextEncoding enc);
 const wchar_t* LineEndingDisplayName(LineEnding le);
 

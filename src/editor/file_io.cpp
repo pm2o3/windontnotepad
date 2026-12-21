@@ -105,7 +105,7 @@ bool WriteFileBytes(const std::wstring& path, const std::vector<uint8_t>& bytes,
         GENERIC_WRITE,
         FILE_SHARE_READ,
         nullptr,
-        CREATE_ALWAYS,
+        OPEN_ALWAYS, // Preserves existing HIDDEN/SYSTEM attributes (CREATE_ALWAYS fails with ACCESS_DENIED)
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
@@ -123,6 +123,13 @@ bool WriteFileBytes(const std::wstring& path, const std::vector<uint8_t>& bytes,
             return false;
         }
         totalWritten += written;
+    }
+
+    // Truncate any remaining bytes if the overwritten file was previously longer.
+    if (!SetEndOfFile(hFile)) {
+        outErr = GetLastError();
+        CloseHandle(hFile);
+        return false;
     }
 
     CloseHandle(hFile);
@@ -170,6 +177,15 @@ bool HasExtension(const std::wstring& path) {
 
 bool SaveToPath(AppState& app, const std::wstring& path, TextEncoding encoding) {
     std::wstring editText = GetEditText(app.hEdit);
+    if (encoding == TextEncoding::Ansi && AnsiEncodingLosesText(editText)) {
+        std::wstring warn = path
+            + L"\n\nThis file contains characters in Unicode format which will be lost if you save this file as an ANSI encoded text file."
+              L" To keep the Unicode information, click Cancel, then use Save As and select one of the Unicode options from the Encoding list."
+              L"\n\nContinue?";
+        if (MessageBoxW(app.hMainWnd, warn.c_str(), NC_APP_NAME_W, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) {
+            return false;
+        }
+    }
     std::vector<uint8_t> encoded = EncodeText(editText, encoding, app.lineEnding);
 
     DWORD err = ERROR_SUCCESS;
