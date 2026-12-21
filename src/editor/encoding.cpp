@@ -91,17 +91,19 @@ bool LooksLikeBomlessUtf16(const uint8_t* data, size_t size, bool& outBigEndian)
         return false;
     }
     size_t samplePairs = std::min<size_t>(size / 2, 1024);
+    // Ceiling division ensures tiny 4-byte files ("test", ".LOG") require at least one NUL byte.
+    const size_t minNulls = (samplePairs + 2) / 3;
     size_t evenNulls = 0;
     size_t oddNulls = 0;
     for (size_t i = 0; i < samplePairs; ++i) {
         if (data[i * 2] == 0) ++evenNulls;
         if (data[i * 2 + 1] == 0) ++oddNulls;
     }
-    if (oddNulls >= (samplePairs / 3) && evenNulls <= (samplePairs / 20)) {
+    if (oddNulls >= minNulls && evenNulls <= (samplePairs / 20)) {
         outBigEndian = false;
         return true;
     }
-    if (evenNulls >= (samplePairs / 3) && oddNulls <= (samplePairs / 20)) {
+    if (evenNulls >= minNulls && oddNulls <= (samplePairs / 20)) {
         outBigEndian = true;
         return true;
     }
@@ -320,6 +322,15 @@ std::vector<uint8_t> EncodeText(const std::wstring& editText, TextEncoding encod
     }
     }
     return out;
+}
+
+bool AnsiEncodingLosesText(const std::wstring& editText) {
+    std::vector<uint8_t> ansiBytes = EncodeText(editText, TextEncoding::Ansi, LineEnding::CrLf);
+    std::wstring roundTrip;
+    if (!TryDecodeMultiByte(CP_ACP, 0, ansiBytes.data(), ansiBytes.size(), roundTrip)) {
+        return true;
+    }
+    return roundTrip != NormalizeLineEndingsForEdit(editText);
 }
 
 const wchar_t* EncodingDisplayName(TextEncoding enc) {

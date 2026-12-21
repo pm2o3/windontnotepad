@@ -4,25 +4,22 @@
 #include "../common/version.h"
 
 #include <algorithm>
-#include <cwctype>
 
 namespace nc {
 
 namespace {
 
-bool CharEquals(wchar_t a, wchar_t b, bool matchCase) {
-    if (matchCase) return a == b;
-    return std::towlower(a) == std::towlower(b);
+// In-place, length-preserving Unicode lowercase (unlike std::towlower in the default "C" locale,
+// which only folds ASCII A-Z and misses accented, Greek, and Cyrillic letters).
+std::wstring FoldCase(std::wstring s) {
+    if (!s.empty()) {
+        CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
+    return s;
 }
 
-bool MatchesAt(const std::wstring& haystack, size_t pos, const std::wstring& needle, bool matchCase) {
-    if (pos + needle.size() > haystack.size()) return false;
-    for (size_t i = 0; i < needle.size(); ++i) {
-        if (!CharEquals(haystack[pos + i], needle[i], matchCase)) {
-            return false;
-        }
-    }
-    return true;
+bool MatchesAt(const std::wstring& haystack, size_t pos, const std::wstring& needle) {
+    return haystack.compare(pos, needle.size(), needle) == 0;
 }
 
 std::wstring GetDlgItemString(HWND hDlg, int ctrlId) {
@@ -180,7 +177,9 @@ INT_PTR CALLBACK ReplaceDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lPara
             std::wstring text = GetEditText(app->hEdit);
             if (selEnd > selStart && selEnd <= text.size()
                 && (selEnd - selStart) == app->settings.searchText.size()
-                && MatchesAt(text, selStart, app->settings.searchText, app->settings.matchCase)) {
+                && (app->settings.matchCase
+                    ? text.compare(selStart, selEnd - selStart, app->settings.searchText) == 0
+                    : FoldCase(text.substr(selStart, selEnd - selStart)) == FoldCase(app->settings.searchText))) {
                 SendMessageW(app->hEdit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(app->settings.replaceText.c_str()));
                 app->modified = true;
                 UpdateWindowTitle(*app);
@@ -284,6 +283,9 @@ std::optional<SearchResult> FindTextInString(
     if (needle.empty() || haystack.size() < needle.size()) {
         return std::nullopt;
     }
+    if (!matchCase) {
+        return FindTextInString(FoldCase(haystack), FoldCase(needle), selStart, selEnd, searchDown, true, wrapAround);
+    }
 
     const size_t maxStart = haystack.size() - needle.size();
     selStart = std::min(selStart, haystack.size());
@@ -292,14 +294,14 @@ std::optional<SearchResult> FindTextInString(
     if (searchDown) {
         size_t startPos = selEnd;
         for (size_t i = startPos; i <= maxStart; ++i) {
-            if (MatchesAt(haystack, i, needle, matchCase)) {
+            if (MatchesAt(haystack, i, needle)) {
                 return SearchResult{ i, needle.size() };
             }
         }
         if (wrapAround) {
             size_t wrapEnd = std::min(startPos, maxStart + 1);
             for (size_t i = 0; i < wrapEnd; ++i) {
-                if (MatchesAt(haystack, i, needle, matchCase)) {
+                if (MatchesAt(haystack, i, needle)) {
                     return SearchResult{ i, needle.size() };
                 }
             }
@@ -309,7 +311,7 @@ std::optional<SearchResult> FindTextInString(
         if (selStart > 0) {
             size_t startPos = std::min(selStart - 1, maxStart);
             for (size_t i = startPos + 1; i-- > 0;) {
-                if (MatchesAt(haystack, i, needle, matchCase)) {
+                if (MatchesAt(haystack, i, needle)) {
                     return SearchResult{ i, needle.size() };
                 }
             }
@@ -317,7 +319,7 @@ std::optional<SearchResult> FindTextInString(
         if (wrapAround) {
             size_t stopAt = selStart;
             for (size_t i = maxStart + 1; i-- > stopAt;) {
-                if (MatchesAt(haystack, i, needle, matchCase)) {
+                if (MatchesAt(haystack, i, needle)) {
                     return SearchResult{ i, needle.size() };
                 }
             }
@@ -336,12 +338,16 @@ size_t ReplaceAllInString(
         return 0;
     }
 
+    // Match against case-folded copies while copying unmatched text from the original string.
+    const std::wstring searchHaystack = matchCase ? text : FoldCase(text);
+    const std::wstring searchNeedle = matchCase ? needle : FoldCase(needle);
+
     std::wstring out;
     out.reserve(text.size());
     size_t count = 0;
     size_t i = 0;
     while (i < text.size()) {
-        if (MatchesAt(text, i, needle, matchCase)) {
+        if (MatchesAt(searchHaystack, i, searchNeedle)) {
             out.append(replacement);
             i += needle.size();
             ++count;

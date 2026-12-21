@@ -136,6 +136,30 @@ void TestEncodingsAndLineEndings() {
         EXPECT_EQ(d.textForEdit, L"Bush hid the facts");
     }
 
+    // Tiny 4-byte plain-text files must NOT be misdetected as BOM-less UTF-16
+    for (const char* tiny : { "test", ".LOG", "hi\r\n" }) {
+        auto d = DecodeBuffer(reinterpret_cast<const uint8_t*>(tiny), std::strlen(tiny));
+        EXPECT_EQ(d.encoding, TextEncoding::Utf8);
+        EXPECT_EQ(d.textForEdit, std::wstring(tiny, tiny + std::strlen(tiny)));
+    }
+
+    // Genuine 4-byte BOM-less UTF-16 LE / BE must still be detected
+    {
+        const uint8_t le[] = { 'h', 0, 'i', 0 };
+        const uint8_t be[] = { 0, 'h', 0, 'i' };
+        auto dLe = DecodeBuffer(le, sizeof(le));
+        auto dBe = DecodeBuffer(be, sizeof(be));
+        EXPECT_EQ(dLe.encoding, TextEncoding::Utf16Le);
+        EXPECT_EQ(dLe.textForEdit, L"hi");
+        EXPECT_EQ(dBe.encoding, TextEncoding::Utf16Be);
+        EXPECT_EQ(dBe.textForEdit, L"hi");
+    }
+
+    // Lossy ANSI detection (unless active system code page is already UTF-8)
+    EXPECT_TRUE(!AnsiEncodingLosesText(L""));
+    EXPECT_TRUE(!AnsiEncodingLosesText(L"plain\r\nascii 123"));
+    EXPECT_EQ(AnsiEncodingLosesText(L"\u65E5 \u05D0 \u0E01"), GetACP() != CP_UTF8);
+
     // Round-trip UTF-8 (multi-byte Unicode + Unix LF)
     {
         std::wstring sample = L"Caf\u00E9 \u2014 \u65E5\u672C\u8A9E\r\nLine 2";
@@ -224,6 +248,16 @@ void TestSearchAndReplace() {
     // Search UP with wrap from start
     auto r7 = FindTextInString(doc, L"alpha", 0, 5, false, false, true);
     EXPECT_TRUE(r7.has_value() && r7->pos == 23);
+
+    // Unicode case-insensitive Find & Replace All (Latin accents, Greek, Cyrillic)
+    {
+        std::wstring uni = L"CAF\u00C9 \u041C\u0418\u0420 \u03A9\u039C";
+        EXPECT_TRUE(FindTextInString(uni, L"caf\u00E9", 0, 0, true, false, false).has_value());
+        EXPECT_TRUE(!FindTextInString(uni, L"caf\u00E9", 0, 0, true, true, false).has_value());
+        EXPECT_TRUE(FindTextInString(uni, L"\u03C9\u03BC", 0, 0, true, false, false).has_value());
+        EXPECT_EQ(ReplaceAllInString(uni, L"\u043C\u0438\u0440", L"world", false), 1u);
+        EXPECT_EQ(uni, L"CAF\u00C9 world \u03A9\u039C");
+    }
 
     // Replace All case-insensitive
     std::wstring copy = doc;
@@ -323,6 +357,42 @@ void TestLiveWin32EditAndFileRoundTrip() {
     EXPECT_EQ(app.encoding, TextEncoding::Utf8);
     EXPECT_EQ(app.lineEnding, LineEnding::Lf);
     EXPECT_EQ(GetEditText(app.hEdit), L"Hello Classic\r\nPlain text only \u2605");
+
+    // Overwrite a HIDDEN file with shorter content: must succeed, truncate cleanly, and keep HIDDEN attribute
+    EXPECT_TRUE(SetFileAttributesW(tempFile.c_str(), FILE_ATTRIBUTE_HIDDEN) != 0);
+    app.filePath = tempFile;
+    SetEditTextClean(app, L"Short");
+    EXPECT_TRUE(SaveCurrentFile(app));
+    EXPECT_TRUE((GetFileAttributesW(tempFile.c_str()) & FILE_ATTRIBUTE_HIDDEN) != 0);
+    EXPECT_TRUE(LoadFileIntoEditor(app, tempFile, ForcedEncoding::Auto, false));
+    EXPECT_EQ(GetEditText(app.hEdit), L"Short");
+
+    // Verify exact 4-byte ".LOG" file opens as UTF-8 and auto-appends timestamp
+    {
+        std::wstring tinyLogFile = std::wstring(tempDir) + L"notepadclassic_test_tinylog.txt";
+        app.filePath = tinyLogFile;
+        app.encoding = TextEncoding::Utf8;
+        app.lineEnding = LineEnding::CrLf;
+        SetEditTextClean(app, L".LOG");
+        EXPECT_TRUE(SaveCurrentFile(app));
+        EXPECT_TRUE(LoadFileIntoEditor(app, tinyLogFile, ForcedEncoding::Auto, false));
+        EXPECT_EQ(app.encoding, TextEncoding::Utf8);
+        EXPECT_TRUE(app.modified);
+        EXPECT_TRUE(GetEditText(app.hEdit).rfind(L".LOG\r\n", 0) == 0);
+        DeleteFileW(tinyLogFile.c_str());
+    }
+
+    // Verify INI outer-quote wrapping preserves quoted registry command lines via Win32 INI APIs
+    {
+        std::wstring iniFile = std::wstring(tempDir) + L"notepadclassic_test_backup.ini";
+        DeleteFileW(iniFile.c_str());
+        std::wstring origCmd = L"\"C:\\Program Files\\Custom Editor\\edit.exe\" \"%1\"";
+        WritePrivateProfileStringW(L"TxtLegacy", L"OpenCommand", (L"\"" + origCmd + L"\"").c_str(), iniFile.c_str());
+        wchar_t buf[1024]{};
+        GetPrivateProfileStringW(L"TxtLegacy", L"OpenCommand", L"", buf, ARRAYSIZE(buf), iniFile.c_str());
+        EXPECT_EQ(std::wstring(buf), origCmd);
+        DeleteFileW(iniFile.c_str());
+    }
 
     // Save & reload a .LOG file -> must auto-append timestamp and mark modified
     app.filePath = logFile;
