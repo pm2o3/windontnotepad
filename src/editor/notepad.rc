@@ -189,7 +189,7 @@ FONT 9, "Segoe UI"
 BEGIN
     ICON            IDI_NOTEPAD, IDC_ABOUT_ICON, 14, 14, 32, 32
     LTEXT           "Notepad Classic", IDC_ABOUT_TITLE, 56, 14, 160, 12
-    LTEXT           "Version 1.0.0", IDC_ABOUT_VERSION, 56, 28, 160, 10
+    LTEXT           "Version 1.0.1", IDC_ABOUT_VERSION, 56, 28, 160, 10
     LTEXT           "A fast, pure plain-text replacement faithful to classic Windows 10 Notepad. No rich text, no tabs, no surprises when pasting.", IDC_ABOUT_DESC, 56, 46, 164, 34
     DEFPUSHBUTTON   "OK", IDOK, 174, 84, 48, 16, WS_TABSTOP
 END

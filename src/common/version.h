@@ -2,11 +2,11 @@
 
 #define NC_VERSION_MAJOR 1
 #define NC_VERSION_MINOR 0
-#define NC_VERSION_PATCH 0
+#define NC_VERSION_PATCH 1
 #define NC_VERSION_BUILD 0
 
-#define NC_VERSION_STRING_A "1.0.0"
-#define NC_VERSION_STRING_W L"1.0.0"
+#define NC_VERSION_STRING_A "1.0.1"
+#define NC_VERSION_STRING_W L"1.0.1"
 #define NC_APP_NAME_W       L"Notepad"
 #define NC_FULL_NAME_W      L"Notepad Classic"
 #define NC_REG_SETTINGS_KEY L"Software\\NotepadClassic"
